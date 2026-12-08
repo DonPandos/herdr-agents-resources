@@ -8,11 +8,16 @@ import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { exec, home, theme, props, run, notify, checking, window, setShared } from "herdr";
 
-const PYTHON = "/usr/bin/python3";
 const EVERY_MS = 30000;
 const ALERT_MB = 200;
 
 const bin = () => props()?.bin ?? `${home()}/.local/bin/agent-procs`;
+// why: macOS always has /usr/bin/python3; on Linux the path varies, so env finds python3 on PATH.
+// props.python overrides both.
+const cli = (args, opts) => {
+  const py = props()?.python ?? (window()?.platform === "linux" ? null : "/usr/bin/python3");
+  return py ? exec(py, [bin(), ...args], opts) : exec("/usr/bin/env", ["python3", bin(), ...args], opts);
+};
 // why: mod.open takes no props, so the chip leaves the ids to select in shared state, and
 // agent-procs takes them when it opens (see PRESELECT in agent-procs/main.js).
 const PRESELECT = "agent-procs.preselect";
@@ -35,7 +40,7 @@ export default class AgentProcsChip extends View {
     if (this.busy) return;
     this.busy = true;
     cx.spawn(async (later) => {
-      const r = await exec(PYTHON, [bin(), "list", "--json"], { timeout: 25000 }).catch(() => null);
+      const r = await cli(["list", "--json"], { timeout: 25000 }).catch(() => null);
       this.busy = false;
       let d = null;
       try { d = r?.code === 0 ? JSON.parse(r.stdout) : null; } catch { d = null; }
@@ -53,7 +58,7 @@ export default class AgentProcsChip extends View {
   // why: `claim` records alerted ids in a shared file, so 3 open Herdr windows give one alert.
   async alert(items) {
     const mb = items.reduce((n, i) => n + (i.mem_mb ?? 0), 0);
-    const r = await exec(PYTHON, [bin(), "claim", ...(mb >= (props()?.alertMb ?? ALERT_MB) ? items.map((i) => i.id) : [])], { timeout: 10000 }).catch(() => null);
+    const r = await cli(["claim", ...(mb >= (props()?.alertMb ?? ALERT_MB) ? items.map((i) => i.id) : [])], { timeout: 10000 }).catch(() => null);
     let fresh = [];
     try { fresh = JSON.parse(r?.stdout ?? "[]"); } catch { fresh = []; }
     if (!fresh.length) return;

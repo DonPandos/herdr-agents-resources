@@ -11,12 +11,17 @@ import { exec, home, theme, props, run, notify, checking, closeOverlay, window, 
 const PRESELECT = "agent-procs.preselect";
 const REFRESH_MS = 5000;
 const CONFIRM_MS = 4000;
-const PYTHON = "/usr/bin/python3";
 const HEAVY_MB = 300;        // a helper this big is shown outside its fold
 const BIG_MB = 500;          // memory shown in bold from here
 const LIST_MAX_W = 1240;     // why: in a wide tab the numbers drift far from the names
 
 const bin = () => props()?.bin ?? `${home()}/.local/bin/agent-procs`;
+// why: macOS always has /usr/bin/python3; on Linux the path varies, so env finds python3 on PATH.
+// props.python overrides both.
+const cli = (args, opts) => {
+  const py = props()?.python ?? (window()?.platform === "linux" ? null : "/usr/bin/python3");
+  return py ? exec(py, [bin(), ...args], opts) : exec("/usr/bin/env", ["python3", bin(), ...args], opts);
+};
 const sum = (items) => items.reduce((n, i) => n + (i.mem_mb ?? 0), 0);
 const spec = (i) => (i.type === "container" ? `c${i.id}` : `p${i.pid}@${i.start}`);
 const stoppable = (i) => !i.protected;
@@ -76,7 +81,7 @@ export default class AgentProcs extends View {
     this.loading = true;
     this.again = false;
     cx.spawn(async (later) => {
-      const r = await exec(PYTHON, [bin(), "list", "--json", ...(this.all ? ["--all"] : [])], { timeout: 25000 })
+      const r = await cli(["list", "--json", ...(this.all ? ["--all"] : [])], { timeout: 25000 })
         .catch((e) => ({ code: -1, stdout: "", stderr: String(e) }));
       this.loading = false;
       if (r.code === 0) {
@@ -122,7 +127,7 @@ export default class AgentProcs extends View {
     for (const i of items) { this.busy.add(i.id); this.selected.delete(i.id); this.failed.delete(i.id); }
     cx.notify();
     cx.spawn(async (later) => {
-      const r = await exec(PYTHON, [bin(), "reap", ...items.map(spec)], { timeout: 90000 }).catch((e) => ({ code: -1, stdout: "", stderr: String(e) }));
+      const r = await cli(["reap", ...items.map(spec)], { timeout: 90000 }).catch((e) => ({ code: -1, stdout: "", stderr: String(e) }));
       let res;
       try { res = JSON.parse(r.stdout); } catch { res = { ok: false, stopped: 0, failed: items.length, errors: [r.stderr.trim() || `exit ${r.code}`], results: [] }; }
       const at = Math.floor(Date.now() / 1000);
@@ -288,7 +293,7 @@ export default class AgentProcs extends View {
         .child(div().flex_1())
         .child(this.button("copy-cmd", "Copy command", false, (cx) => cx.write_to_clipboard(i.cmd ?? i.name), t, "key: c"))
         .child(this.button("copy-id", i.pid ? "Copy PID" : "Copy ID", false, (cx) => cx.write_to_clipboard(String(i.pid ?? i.id)), t))
-        .when(Boolean(folder), (el) => el.child(this.button("open-folder", "Open folder", false, () => exec("/usr/bin/open", [folder], { timeout: 5000 }), t, folder)))
+        .when(Boolean(folder), (el) => el.child(this.button("open-folder", "Open folder", false, () => (window()?.platform === "linux" ? exec("/usr/bin/env", ["xdg-open", folder], { timeout: 5000 }) : exec("/usr/bin/open", [folder], { timeout: 5000 })), t, folder)))
         .when(mine, (el) => el.child(this.button("go-agent", "Show agent", false, () => run("agent.focus", { terminal: term.terminal }), t)))
         .when(stoppable(i) && !this.busy.has(i.id), (el) => el.child(div().id("detail-stop").h(22).px(10).flex().items_center().rounded(5).text_size(11).cursor_pointer()
           .bg(armed ? t.ansi1 : t.background).text_color(armed ? t.background : t.foreground).hover((s) => s.bg(armed ? t.ansi1 : t.hover))

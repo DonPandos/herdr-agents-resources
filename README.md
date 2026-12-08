@@ -27,8 +27,13 @@ This repo answers two questions:
 
 ## Requirements
 
-- **macOS.** The tool reads process environments with `sysctl` (`KERN_PROCARGS2`) and uses `ps` and `lsof`. It does not work on Linux or Windows.
-- **`/usr/bin/python3`, Python 3.9 or newer.** It comes with the Xcode Command Line Tools. The tool uses only the standard library.
+- **macOS or Linux.** Windows is not supported.
+  - macOS: the tool reads process environments with `sysctl` (`KERN_PROCARGS2`) and uses `ps` and `lsof`.
+  - Linux: the tool reads everything from `/proc`. It does not need `ps`, `lsof` or `ss`. The Linux support was tested only in a container, not with a real Herdr Linux window.
+- **Python 3.9 or newer.** The tool uses only the standard library.
+  - macOS: `/usr/bin/python3`. It comes with the Xcode Command Line Tools.
+  - Linux: the first `python3` in `PATH` (the mods run `/usr/bin/env python3`).
+  - The `python` prop overrides this on both systems (see [Props](#props)).
 - **Herdr desktop app.** Tested with herdr-app 0.1.20.
 - **herdr-core** (`hc`). Tested with hc 0.1.23. The Herdr app installs it.
 - **Docker** (optional). Without Docker, the list shows only processes.
@@ -59,7 +64,7 @@ The agent reads the files and tells you what the mods do. Then it installs them 
    git clone https://github.com/DonPandos/herdr-agents-resources ~/herdr-agents-resources
    ```
 
-2. Link the CLI into `~/.local/bin`. The mods run `/usr/bin/python3 ~/.local/bin/agent-procs`. You can also copy the file.
+2. Link the CLI into `~/.local/bin`. The mods run `/usr/bin/python3 ~/.local/bin/agent-procs` on macOS, and `/usr/bin/env python3 ~/.local/bin/agent-procs` on Linux. You can also copy the file.
 
    ```sh
    mkdir -p ~/.local/bin
@@ -90,7 +95,7 @@ The agent reads the files and tells you what the mods do. Then it installs them 
    herdr-app check ~/.config/herdr-app/mods/agent-procs-chip
    ```
 
-   `herdr-app` is the app's program: `/Applications/Herdr.app/Contents/MacOS/Herdr` or `~/Applications/Herdr.app/Contents/MacOS/Herdr`.
+   `herdr-app` is the app's program. On macOS it is `/Applications/Herdr.app/Contents/MacOS/Herdr` or `~/Applications/Herdr.app/Contents/MacOS/Herdr`. On Linux, use the path where you installed the app.
 
 6. Restart the app. Herdr finds a new mod folder only when the app starts. `app.restart` keeps your terminals running:
 
@@ -205,7 +210,7 @@ The texts in "Why it is here":
 Click a row to show its details under the list. Click it again, click **×** or press `Esc` to close them. The details show the full command, the folder, the terminal, the process id and start time, the container id and the ports. The buttons:
 
 - **Copy command** and **Copy PID** (or **Copy ID** for a container).
-- **Open folder** opens the item's folder in Finder.
+- **Open folder** opens the item's folder in Finder (macOS) or with `xdg-open` (Linux).
 - **Show agent** goes to the agent's terminal. It shows only when that terminal is open and is in the session of this window.
 - **Kill** or **Stop**.
 
@@ -265,6 +270,7 @@ Props are optional settings that a layout or a command gives to a mod.
 | Mod | Prop | Default | What it does |
 | --- | --- | --- | --- |
 | both | `bin` | `~/.local/bin/agent-procs` | Path of the CLI. |
+| both | `python` | `/usr/bin/python3` (macOS), `python3` from `PATH` (Linux) | Path of the Python program that runs the CLI. |
 | agent-procs | `sort` | none | `"cpu"`, `"mem"` or `"age"`: opens the sorted list. |
 | agent-procs | `show` | none | An item id (for example `p12345`): opens with the cursor on this item. |
 | agent-procs-chip | `alertMb` | `200` | The left-over memory in MB that gives an alert. |
@@ -321,21 +327,23 @@ Only `agent-procs stop <name> --force` (or `reap … --force`) stops a protected
 
 ## How it works
 
-1. **Find the processes.** Each process that starts in a Herdr terminal gets two environment variables from it: `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET`. Their child processes get them too, also after they detach. The socket path contains the herdr-core session name. The CLI lists your own processes with `ps -x`. It reads the environment of each one with `sysctl` (`KERN_PROCARGS2`). A process with both variables has the *Herdr mark*.
-2. **Find open terminals.** Each folder in `${XDG_STATE_HOME:-~/.local/state}/herdr-core` is one session. A session whose `core.lock` is open (`lsof`) has a running core. For each running session, the CLI runs `HC_SESSION=<session> hc ls --json`. A terminal that `hc ls` does not list is closed. A stopped session has no open terminals. Everything that a closed terminal started is left over. The CLI does not run `hc ls` for a stopped session, because `hc ls` would start its core.
+1. **Find the processes.** Each process that starts in a Herdr terminal gets two environment variables from it: `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET`. Their child processes get them too, also after they detach. The socket path contains the herdr-core session name. The CLI lists your own processes and reads the environment of each one. On macOS it uses `ps -x` and `sysctl` (`KERN_PROCARGS2`). On Linux it reads `/proc/<pid>/stat`, `cmdline` and `environ`. A process with both variables has the *Herdr mark*.
+2. **Find open terminals.** Each folder in `${XDG_STATE_HOME:-~/.local/state}/herdr-core` is one session. A session whose `core.lock` is open has a running core. On macOS the CLI checks this with `lsof`. On Linux it looks through `/proc/*/fd`. For each running session, the CLI runs `HC_SESSION=<session> hc ls --json`. A terminal that `hc ls` does not list is closed. A stopped session has no open terminals. Everything that a closed terminal started is left over. The CLI does not run `hc ls` for a stopped session, because `hc ls` would start its core.
 3. **Make items.** Shells, `gitstatusd` and the agent itself (for example `claude`, `codex`, `gemini`, `opencode`, `aider`) belong to the terminal. The CLI hides them. The programs that they start are the items. An item is the top process plus all its marked child processes. Chrome starts its crash handlers as detached processes. The CLI puts them into the same item as the browser that runs from the same `.app`.
-4. **Add folders and ports.** `lsof` gives the folder of each item and the TCP ports that its processes listen on.
+4. **Add folders and ports.** The CLI finds the folder of each item and the TCP ports that its processes listen on. On macOS it uses `lsof`. On Linux it reads `/proc/<pid>/cwd`, `/proc/net/tcp` and `/proc/net/tcp6`.
 5. **Link containers.** The CLI reads `docker ps` and `docker inspect`. A container belongs to a `docker run` process when this process has the same image in its command line and started within 20 seconds of the container. Then the container is in the same terminal group, and it is left over when that terminal is closed. A `--rm` container without a `docker run` process is left over too: such containers (for example MCP servers that run with `docker run --rm -i`) normally stop with their client. CPU and memory come from `docker stats`.
 6. **Remember terminals.** The CLI saves the last known title and folder of each terminal for 14 days. So a closed terminal can still say what it was.
-7. **Stop.** `reap` first checks each process again. It refuses a process without the Herdr mark. It refuses a process whose start time changed by more than 3 seconds, because then the process id now belongs to another process. Then it sends `SIGTERM` to all process trees at once. It waits up to 3 seconds. It sends `SIGKILL` to the processes that still run, and checks again after 1 second. It reports each process that did not stop. Containers stop with one `docker stop -t 5` call.
+7. **Stop.** `reap` first checks each process again. It refuses a process without the Herdr mark. It refuses a process whose start time changed by more than 3 seconds, because then the process id now belongs to another process. Then it sends `SIGTERM` to all process trees at once. It waits up to 3 seconds. It sends `SIGKILL` to the processes that still run, and checks again after 1 second. It reports each process that did not stop. A zombie process (it ended, but its parent did not collect it yet) counts as stopped. A bad spec gives an error in the results, and the other specs still run. Containers stop with one `docker stop -t 5` call.
 
 The view runs `agent-procs list --json` every 5 seconds. The chip runs it every 30 seconds. Both skip the update while the window is hidden.
 
 ## Security
 
-The mods and the CLI run programs on your Mac and can stop processes. Read `bin/agent-procs` (about 620 lines), `mods/agent-procs/main.js` (about 440 lines) and `mods/agent-procs-chip/main.js` (about 90 lines) before you install them.
+The mods and the CLI run programs on your computer and can stop processes. Read `bin/agent-procs` (about 760 lines), `mods/agent-procs/main.js` (about 440 lines) and `mods/agent-procs-chip/main.js` (about 90 lines) before you install them.
 
-- **Programs it runs:** the mods run `/usr/bin/python3` (the CLI), `/bin/sh` (to read `HC_SESSION`) and `/usr/bin/open` (for "Open folder"). The CLI runs `ps`, `lsof`, `hc` and `docker`.
+- **Programs it runs:**
+  - The mods run the CLI with `/usr/bin/python3` (macOS) or `/usr/bin/env python3` (Linux). They run `/bin/sh` to read `HC_SESSION`. For "Open folder" they run `/usr/bin/open` (macOS) or `xdg-open` (Linux).
+  - The CLI runs `hc` and `docker`. On macOS it also runs `ps` and `lsof`. On Linux it reads `/proc` instead.
 - **What it reads:** the process list, and the command line and environment of your own processes. Environments can contain secrets. The CLI uses only `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET`. It does not save or show other variables. But the list shows the full command line of each item, and a command line can contain a secret. It also reads `hc ls`, `docker ps`, `docker inspect`, `docker stats`, the folder names in `~/.local/state/herdr-core`, and `~/.config/agent-procs/config.json`.
 - **Files it writes:** only in `~/.cache/agent-procs/`: `docker-stats.json`, `terminals.json` (titles and folders of your terminals, kept 14 days) and `notified.json`. The mods also keep the key `agent-procs.preselect` in Herdr's shared state.
 - **What it can stop:** only processes with the Herdr mark, together with all their child processes, and containers that are not protected. In the mods, each stop needs a second click. The CLI stops at once, and `--force` also stops protected containers.
@@ -343,15 +351,17 @@ The mods and the CLI run programs on your Mac and can stop processes. Read `bin/
 
 ## Limits
 
-- macOS only.
+- macOS and Linux only. The Linux support was tested only in a container, not with a real Herdr Linux window.
+- On Linux, CPU % is the average over the full life of the process, not the current load. On macOS it is the value from `ps`.
+- On Linux, a detached process can have `systemd --user` as its parent instead of process 1. The CLI treats both as detached.
 - The CLI does not know about `HC_SOCKET` or a `socket` setting in the core config. It finds sessions only as folders in `${XDG_STATE_HOME:-~/.local/state}/herdr-core`.
-- macOS hides the environment of its own system programs (for example `/bin/sleep` and `/bin/sh`). These never have the Herdr mark, so the list does not show them. Normal programs, for example `java`, `node`, Chrome and `docker`, have the mark.
+- macOS hides the environment of its own system programs (for example `/bin/sleep` and `/bin/sh`). These never have the Herdr mark, so the list does not show them. Normal programs, for example `java`, `node`, Chrome and `docker`, have the mark. Linux does not hide the environment of your own processes.
 - Processes that you started outside Herdr terminals are not in the list. Their `docker run` containers are not linked to a terminal.
 - A `--rm` container needs a `docker run` process with the Herdr mark. If another program started it (for example an IDE, another terminal app, or a library that talks to the Docker API), the list calls it left over, also while it is in use.
 - Memory is RSS (resident memory). Memory that processes share is counted once for each process. So programs with many processes, for example browsers, show more memory than they really use.
 - The link between a container and its `docker run` process is a guess from the image and the start time. Two `docker run` calls with the same image within 20 seconds can be linked the wrong way.
 - Testcontainers containers are not linked to the Java process that started them. They show under "Other containers".
-- Only this Mac. Remote machines are not covered.
+- Only this computer. Remote machines are not covered.
 - If `hc ls` fails for a session, the list shows "Not reachable: …". The tool then calls nothing in that session left over.
 - The view updates every 5 seconds, and the chip every 30 seconds. Both skip updates while the window is hidden. `docker stats` values can be up to 30 seconds old.
 - Container names that Docker made up (for example `quirky_hopper`) show the image name instead. A name of your own with the same form (lowercase letters, one `_`, lowercase letters) shows the image name too.
@@ -364,13 +374,14 @@ The mods and the CLI run programs on your Mac and can stop processes. Read `bin/
 
 **"update failed" at the top.**
 - Run `~/.local/bin/agent-procs list` in a terminal and read the error.
-- Check that `/usr/bin/python3` works. On a new Mac, it asks you to install the Command Line Tools.
+- macOS: check that `/usr/bin/python3` works. On a new Mac, it asks you to install the Command Line Tools.
+- Linux: check that `python3` is in the `PATH` that the Herdr app gives to mods. If it is not, give its full path in the `python` prop.
 
 **"Docker is not reachable: containers are not shown."**
 - Docker Desktop (or your Docker engine) does not run, or `docker` is not in `~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin`.
 
 **A program is not in the list.**
-- It was started outside a Herdr terminal, or it is a macOS system program.
+- It was started outside a Herdr terminal, or it is a macOS system program (see [Limits](#limits)).
 - It is in a shell terminal without an agent. Click **Include shell terminals**.
 - It is a shell, `gitstatusd` or an agent. The list hides these.
 
