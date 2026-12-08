@@ -1,0 +1,19 @@
+{
+  "place": "none",
+  "title": "Agent processes",
+  "overlay": { "kind": "dialog", "width": 1000, "height": 0.8 },
+  "palette": [
+    {
+      "title": "Agent processes: open in a new tab",
+      "command": "tab.new",
+      "args": { "mod": "agent-procs", "name": "Processes" },
+      "words": "processes procs agents running kill stop docker containers memory cpu resources leftover"
+    },
+    {
+      "title": "Agent processes: show as a popup",
+      "command": "mod.open",
+      "args": { "name": "agent-procs" },
+      "words": "processes procs agents running kill stop docker containers memory cpu resources leftover"
+    }
+  ]
+}

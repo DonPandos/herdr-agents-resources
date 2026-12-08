@@ -1,0 +1,630 @@
+#!/usr/bin/env python3
+"""agent-procs: lists what agents in Herdr terminals left running, and stops it.
+
+Every process started in a Herdr terminal inherits HC_TERMINAL_ID and HC_TERMINAL_SOCKET
+(which names the herdr-core session), also after it detaches. This tool reads those marks
+from each process's environment, groups the processes by session and terminal, links
+`docker run` containers to their client process, and flags what is left over: processes of
+closed terminals and `--rm` containers whose client is gone. The Herdr mod `agent-procs`
+and the CLI below both use `list --json`.
+
+Usage:
+  agent-procs                      table of agent terminals and left-over processes
+  agent-procs list [--json] [--all] [--no-docker]
+  agent-procs watch [--all]        the table, again every 3 s
+  agent-procs kill <pid> [--start <epoch>]
+  agent-procs stop <container> [--force]
+  agent-procs reap <p<pid>@<start> | c<container>>... [--force]   stop many at once
+  agent-procs claim <id>...        which ids are new since the last call (for alerts)
+"""
+
+import calendar
+import ctypes
+import ctypes.util
+import fnmatch
+import json
+import os
+import re
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "herdr-core")
+CONFIG = os.path.join(HOME, ".config/agent-procs/config.json")
+STATS_CACHE = os.path.join(HOME, ".cache/agent-procs/docker-stats.json")
+STATS_MAX_AGE_S = 30
+# Last known title and folder of each terminal, so a closed terminal can still say what it was.
+TERMS_CACHE = os.path.join(HOME, ".cache/agent-procs/terminals.json")
+TERMS_KEEP_S = 14 * 86400
+# why: the mod runs us with the app's minimal PATH, which has neither hc nor docker.
+PATH = os.pathsep.join([os.path.join(HOME, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+
+SHELLS = {"zsh", "-zsh", "bash", "-bash", "sh", "fish", "dash", "login", "tmux"}
+AGENTS = {"claude", "codex", "gemini", "opencode", "pi", "amp", "cursor-agent", "aider"}
+DEFAULT_CONFIG = {
+    # Containers that are never stopped from here: fnmatch patterns on the container name.
+    "protected": [],
+    # why: compose stacks are usually the person's own long-running infra, not an agent's leftovers.
+    "protect_compose": True,
+}
+
+_libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+_ARGBUF = ctypes.create_string_buffer(1 << 20)
+
+
+def run(argv, timeout=10, env=None):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env={**os.environ, "PATH": PATH, **(env or {})})
+        return r.returncode, r.stdout, r.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, "", str(e)
+
+
+def procargs(pid):
+    """argv and environment of one of our own processes (KERN_PROCARGS2), or None."""
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(len(_ARGBUF))
+    if _libc.sysctl(mib, 3, _ARGBUF, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+        return None
+    raw = _ARGBUF.raw[: size.value]
+    argc = struct.unpack("i", raw[:4])[0]
+    parts = raw[4:].split(b"\0")
+    i = 1  # parts[0] is the exec path, then NUL padding
+    while i < len(parts) and parts[i] == b"":
+        i += 1
+    argv = [a.decode(errors="replace") for a in parts[i : i + argc]]
+    env = {}
+    # why: a program that sets its own title (node's process.title, prettierd) overwrites argv with
+    # NULs, so empty entries do not mark the end of the environment. The Apple strings that follow
+    # it (executable_path=...) never use HC_* names, so reading them too is harmless.
+    for e in parts[i + argc :]:
+        k, sep, v = e.decode(errors="replace").partition("=")
+        if sep:
+            env.setdefault(k, v)
+    return argv, env
+
+
+def etime_s(s):
+    days, _, rest = s.rpartition("-")
+    nums = [int(x) for x in rest.split(":")]
+    while len(nums) < 3:
+        nums.insert(0, 0)
+    return (int(days) if days else 0) * 86400 + nums[0] * 3600 + nums[1] * 60 + nums[2]
+
+
+def processes():
+    code, out, _ = run(["ps", "-x", "-o", "pid=,ppid=,pcpu=,rss=,etime=,comm="])
+    now = time.time()
+    rows = {}
+    for line in out.splitlines():
+        f = line.split(None, 5)
+        if len(f) < 6:
+            continue
+        pid = int(f[0])
+        rows[pid] = {"pid": pid, "ppid": int(f[1]), "cpu": float(f[2]), "rss_kb": int(f[3]),
+                     "age_s": etime_s(f[4]), "start": int(now - etime_s(f[4])), "comm": f[5]}
+    return rows
+
+
+def running_cores(names):
+    """Sessions whose core runs: a running core keeps its core.lock open."""
+    locks = {os.path.join(STATE_DIR, n, "core.lock"): n for n in names}
+    present = [p for p in locks if os.path.exists(p)]
+    if not present:
+        return set()
+    _, out, _ = run(["lsof", "-Fn"] + present, timeout=5)
+    return {locks[line[1:]] for line in out.splitlines() if line.startswith("n") and line[1:] in locks}
+
+
+def sessions():
+    """herdr-core sessions and their live terminals; a session whose `hc ls` failed maps to None.
+    A stopped session maps to {}: none of its terminals is open."""
+    out = {}
+    names = sorted(d for d in os.listdir(STATE_DIR) if os.path.isdir(os.path.join(STATE_DIR, d))) if os.path.isdir(STATE_DIR) else []
+    running = running_cores(names)
+    for name in names:
+        # why: `hc ls` starts the core of a stopped session, and this runs every few seconds.
+        if name not in running:
+            out[name] = {}
+            continue
+        code, text, _ = run(["hc", "ls", "--json"], env={"HC_SESSION": name}, timeout=5)
+        try:
+            data = json.loads(text) if code == 0 else None
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            data = data.get("terminals", [])
+        out[name] = None if data is None else {t["address"]: t for t in data}
+    return out
+
+
+def base(path):
+    return os.path.basename(path or "")
+
+
+def is_agent(row):
+    argv = row.get("argv") or []
+    names = {base(row["comm"])} | {base(a) for a in argv[:2]}
+    return bool(names & AGENTS) or any("claude-code" in a for a in argv[:2])
+
+
+def label(row):
+    """A short name and a detail line for a process, e.g. ("java", "app.jar")."""
+    argv = row.get("argv") or [row["comm"]]
+    name = base(row["comm"])
+    args = [a for a in argv[1:] if a]
+    if name == "java":
+        if "-jar" in args and args.index("-jar") + 1 < len(args):
+            return "java", base(args[args.index("-jar") + 1])
+        if any("plexus.classworlds" in a for a in args):
+            return "maven", " ".join(a for a in args if not a.startswith("-") and "classworlds" not in a and "/" not in a)[:120]
+        mains = [a for a in args if not a.startswith("-") and "." in a and "/" not in a and ":" not in a]
+        return "java", (mains[-1] if mains else "")
+    if name in ("node", "python", "Python", "python3", "ruby", "bun", "deno") and args:
+        script = next((a for a in args if not a.startswith("-")), "")
+        parts = script.split("/")
+        if "node_modules" in parts and parts.index("node_modules") + 1 < len(parts):
+            pkg = parts[parts.index("node_modules") + 1]
+            script = parts[parts.index("node_modules") + 2] if pkg.startswith("@") and parts.index("node_modules") + 2 < len(parts) else pkg
+            if script == ".bin" and len(parts) > parts.index("node_modules") + 2:
+                script = parts[parts.index("node_modules") + 2]
+        else:
+            script = base(script)
+        return name, " ".join([script] + [a for a in args[1:] if not a.startswith("/")])[:120]
+    if name == "docker" and args[:1] == ["run"]:
+        return "docker run", " ".join(a for a in args[1:] if not a.startswith("-"))[:120]
+    words = [base(a) for a in args if not a.startswith("-")][:3]
+    return name, " ".join(words)[:120]
+
+
+def docker_containers():
+    code, ids, _ = run(["docker", "ps", "-q", "--no-trunc"], timeout=8)
+    if code != 0:
+        return None
+    ids = ids.split()
+    if not ids:
+        return []
+    code, out, _ = run(["docker", "inspect"] + ids, timeout=10)
+    return json.loads(out) if code == 0 else None
+
+
+def docker_stats():
+    """CPU and memory per container id prefix; cached because `docker stats` takes 1-2 s."""
+    try:
+        with open(STATS_CACHE) as f:
+            cached = json.load(f)
+        if time.time() - cached["at"] < STATS_MAX_AGE_S:
+            return cached["stats"]
+    except (OSError, ValueError, KeyError):
+        pass
+    code, out, _ = run(["docker", "stats", "--no-stream", "--format", "{{json .}}"], timeout=15)
+    stats = {}
+    for line in out.splitlines() if code == 0 else []:
+        try:
+            s = json.loads(line)
+        except ValueError:
+            continue
+        stats[s["ID"][:12]] = {"cpu": float(s.get("CPUPerc", "0%").rstrip("%") or 0), "mem_mb": mem_mb(s.get("MemUsage", "").split("/")[0])}
+    os.makedirs(os.path.dirname(STATS_CACHE), exist_ok=True)
+    with open(STATS_CACHE, "w") as f:
+        json.dump({"at": time.time(), "stats": stats}, f)
+    return stats
+
+
+def mem_mb(text):
+    text = text.strip()
+    for unit, factor in (("GiB", 1024), ("MiB", 1), ("KiB", 1 / 1024), ("GB", 1000), ("MB", 1), ("kB", 1 / 1000), ("B", 1 / 1048576)):
+        if text.endswith(unit):
+            try:
+                return round(float(text[: -len(unit)]) * factor, 1)
+            except ValueError:
+                return 0
+    return 0
+
+
+def iso_epoch(text):
+    # Docker gives "2026-12-07T09:17:16.123456789Z": keep the seconds.
+    return calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S")) if text and not text.startswith("0001") else 0
+
+
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            return {**DEFAULT_CONFIG, **json.load(f)}
+    except (OSError, ValueError):
+        return dict(DEFAULT_CONFIG)
+
+
+def lsof_fields(argv):
+    """(pid, name) pairs from `lsof -F pn` output."""
+    code, out, _ = run(["lsof"] + argv, timeout=8)
+    pid = None
+    for line in out.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n") and pid is not None:
+            yield pid, line[1:]
+
+
+def short_path(path):
+    return "~" + path[len(HOME):] if path and (path == HOME or path.startswith(HOME + "/")) else path
+
+
+def bundle(row):
+    """The macOS app bundle a process runs from (".../Chrome.app"), or None."""
+    path = (row.get("argv") or [""])[0] or row["comm"]
+    return path[: path.index(".app/") + 4] if ".app/" in path else None
+
+
+def remember_terminals(sess):
+    """Updates and returns the cache of last known terminal titles and folders."""
+    try:
+        with open(TERMS_CACHE) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    now, before = int(time.time()), json.dumps(cache, sort_keys=True)
+    for session, live in sess.items():
+        for tid, info in (live or {}).items():
+            cache[f"{session}/{tid}"] = {"where": info.get("where"), "cwd": info.get("cwd"), "agent": info.get("agent"), "seen": now}
+    cache = {k: v for k, v in cache.items() if now - v.get("seen", 0) < TERMS_KEEP_S}
+    if json.dumps(cache, sort_keys=True) != before:
+        os.makedirs(os.path.dirname(TERMS_CACHE), exist_ok=True)
+        with open(TERMS_CACHE, "w") as f:
+            json.dump(cache, f)
+    return cache
+
+
+def collect(show_all=False, with_docker=True):
+    cfg = load_config()
+    rows = processes()
+    sess = sessions()
+    known = remember_terminals(sess)
+    me = {os.getpid(), os.getppid()}
+    marked = {}
+    for pid, r in rows.items():
+        a = procargs(pid)
+        if not a or pid in me:
+            continue
+        argv, env = a
+        tid, sock = env.get("HC_TERMINAL_ID"), env.get("HC_TERMINAL_SOCKET", "")
+        if not tid or "/herdr-core/" not in sock:
+            continue
+        r.update(argv=argv, session=sock.split("/herdr-core/", 1)[1].split("/", 1)[0], terminal=tid)
+        marked[pid] = r
+
+    # why: shells, prompt helpers and the agent itself belong to the terminal, not to the work;
+    # what they start is the work. Each shown process is a root plus its marked children.
+    def hidden(r):
+        n = base(r["comm"])
+        return n in SHELLS or n.startswith("gitstatusd") or is_agent(r)
+
+    shown = {pid: r for pid, r in marked.items() if not hidden(r)}
+    roots = {}
+    for pid, r in shown.items():
+        top, p = pid, r["ppid"]
+        while p in marked:
+            if p in shown:
+                top = p
+            p = marked[p]["ppid"]
+        roots.setdefault(top, []).append(pid)
+
+    # why: Chrome starts its crash handlers detached (parent 1); they belong with the browser that
+    # runs from the same .app bundle, so the person stops them together.
+    for top in [t for t in roots if rows[t]["ppid"] == 1]:
+        b = bundle(rows[top])
+        owner = next((o for o, pids in roots.items() if o != top and b and rows[o]["terminal"] == rows[top]["terminal"]
+                      and rows[o]["session"] == rows[top]["session"] and any(bundle(rows[p]) == b for p in pids)), None)
+        if owner:
+            roots[owner] += roots.pop(top)
+
+    cwds = dict(lsof_fields(["-a", "-d", "cwd", "-Fpn", "-p", ",".join(map(str, roots))])) if roots else {}
+    ports = {}
+    for pid, name in lsof_fields(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]):
+        ports.setdefault(pid, set()).add(name.rsplit(":", 1)[-1])
+
+    terminals = {}
+
+    def terminal(session, tid):
+        key = f"{session}/{tid}"
+        if key not in terminals:
+            live = sess.get(session)
+            info = (live or {}).get(tid)
+            state = "unknown" if live is None else ("live" if info else "closed")
+            was = known.get(key, {}) if not info else {}
+            terminals[key] = {"key": key, "session": session, "terminal": tid, "state": state,
+                              "agent": (info or was).get("agent"), "status": (info or {}).get("status"),
+                              "where": (info or was).get("where"), "cwd": short_path((info or was).get("cwd")), "items": []}
+        return terminals[key]
+
+    clients = []
+    for top, pids in roots.items():
+        r = rows[top]
+        parent = marked.get(r["ppid"])
+        # why: agents start MCP servers through `sh -c` as often as directly, so the name decides too.
+        mcp = "mcp" in (r["comm"] + " " + " ".join(r["argv"])).lower()
+        kind = "detached" if r["ppid"] == 1 else "helper" if mcp or (parent and is_agent(parent)) else "job"
+        name, detail = label(r)
+        t = terminal(r["session"], r["terminal"])
+        closed = t["state"] == "closed"
+        reason = ("terminal closed" if closed else "parent exited" if kind == "detached"
+                  else "MCP server" if mcp else "agent helper" if kind == "helper" else "started in terminal")
+        item = {"type": "process", "kind": kind, "reason": reason, "id": f"p{top}", "pid": top, "start": r["start"], "name": name, "detail": detail,
+                "cmd": " ".join(a for a in r["argv"] if a)[:600] or r["comm"], "cwd": short_path(cwds.get(top)),
+                "ports": sorted({x for p in pids for x in ports.get(p, ())}, key=lambda x: int(x) if x.isdigit() else 0),
+                "cpu": round(sum(rows[p]["cpu"] for p in pids), 1),
+                "mem_mb": round(sum(rows[p]["rss_kb"] for p in pids) / 1024, 1), "count": len(pids), "age_s": r["age_s"],
+                "leftover": closed}
+        t["items"].append(item)
+        if base(r["comm"]) == "docker" and r["argv"][1:2] == ["run"]:
+            clients.append((item, r))
+
+    others, docker_ok = [], None
+    if with_docker:
+        containers = docker_containers()
+        docker_ok = containers is not None
+        stats = docker_stats() if containers else {}
+        for c in containers or []:
+            labels = c.get("Config", {}).get("Labels") or {}
+            name, image = c.get("Name", "").lstrip("/"), c.get("Config", {}).get("Image", "")
+            created = iso_epoch(c.get("Created", ""))
+            started = iso_epoch(c.get("State", {}).get("StartedAt", "")) or created
+            compose = labels.get("com.docker.compose.project")
+            protected = any(fnmatch.fnmatch(name, p) for p in cfg["protected"]) or bool(compose and cfg["protect_compose"])
+            st = stats.get(c["Id"][:12], {})
+            host_ports = sorted({b.get("HostPort") for v in (c.get("NetworkSettings", {}).get("Ports") or {}).values() for b in (v or []) if b.get("HostPort")}, key=int)
+            # why: names like goofy_heyrovsky are made up by Docker and say nothing; the image does.
+            generated = not compose and re.fullmatch(r"[a-z]+_[a-z]+", name or "") is not None and not protected
+            shown_name = image.split("/")[-1].split(":")[0] if generated else name
+            detail = (f"{image} · {name}" if generated else image) + (f" · compose {compose}" if compose else "")
+            item = {"type": "container", "kind": "container", "id": c["Id"][:12], "name": shown_name, "detail": detail, "ports": host_ports,
+                    "cmd": f"docker container {name} ({image})", "reason": "protected" if protected else f"compose {compose}" if compose else "not linked",
+                    "cpu": st.get("cpu"), "mem_mb": st.get("mem_mb"), "count": 1, "age_s": int(time.time() - started) if started else None,
+                    "protected": protected, "auto_remove": bool(c.get("HostConfig", {}).get("AutoRemove")), "leftover": False}
+            # A `docker run` client started within 20 s of the container, with the same image, owns it.
+            match = min((cl for cl in clients if image in cl[1]["argv"] and abs(cl[1]["start"] - created) <= 20 and not cl[0].get("container")),
+                        key=lambda cl: abs(cl[1]["start"] - created), default=None)
+            if match:
+                match[0]["container"] = item["id"]
+                item["leftover"] = match[0]["leftover"]
+                item["reason"] = "terminal closed" if item["leftover"] else f"docker run (pid {match[0]['pid']})"
+                terminal(match[1]["session"], match[1]["terminal"])["items"].append(item)
+            else:
+                # why: `docker run --rm -i` (stdio MCP servers) normally ends with its client; alive without one, it is left over.
+                item["leftover"] = item["auto_remove"] and not compose and not protected
+                if item["leftover"]:
+                    item["reason"] = "client gone (--rm)"
+                others.append(item)
+
+    def keep(t):
+        return show_all or t["state"] != "live" or (t["agent"] or "") not in SHELLS
+
+    shown_terms = [t for t in terminals.values() if t["items"] and keep(t)]
+    for t in shown_terms:
+        t["items"].sort(key=lambda i: -(i.get("mem_mb") or 0))
+        t["mem_mb"] = round(sum(i.get("mem_mb") or 0 for i in t["items"]), 1)
+    shown_terms.sort(key=lambda t: (t["state"] != "closed", -t["mem_mb"]))
+    others.sort(key=lambda i: (not i["leftover"], i["protected"], -(i.get("mem_mb") or 0)))
+    every = [i for t in shown_terms for i in t["items"]] + others
+    left = [i for i in every if i["leftover"]]
+    free = [i for i in every if not i.get("protected")]
+    return {"at": int(time.time()), "sessions": {k: v is not None for k, v in sess.items()}, "docker": docker_ok,
+            "terminals": shown_terms, "containers": others,
+            "totals": {"items": len(every), "mem_mb": round(sum(i.get("mem_mb") or 0 for i in every), 1),
+                       "leftover": len(left), "leftover_mem_mb": round(sum(i.get("mem_mb") or 0 for i in left), 1),
+                       "killable_mem_mb": round(sum(i.get("mem_mb") or 0 for i in free), 1),
+                       "protected_mem_mb": round(sum(i.get("mem_mb") or 0 for i in every if i.get("protected")), 1)}}
+
+
+NOTIFIED = os.path.join(HOME, ".cache/agent-procs/notified.json")
+
+
+def claim(ids):
+    """Returns the ids not claimed before and records them, so that one alert is shown per
+    left-over item even when several Herdr windows ask. Ids no longer asked about are forgotten."""
+    try:
+        with open(NOTIFIED) as f:
+            seen = set(json.load(f))
+    except (OSError, ValueError):
+        seen = set()
+    new = [i for i in ids if i not in seen]
+    os.makedirs(os.path.dirname(NOTIFIED), exist_ok=True)
+    tmp = NOTIFIED + f".{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(sorted(set(ids)), f)
+    os.replace(tmp, NOTIFIED)
+    return new
+
+
+def descendants(pid, rows):
+    kids = [p for p, r in rows.items() if r["ppid"] == pid]
+    return [d for k in kids for d in descendants(k, rows)] + kids
+
+
+def kill_many(targets):
+    """Stops process trees that Herdr terminals started: TERM to all at once, then KILL what is
+    still alive after 3 s. `targets` is a list of (pid, start or None); returns one result each."""
+    rows = processes()
+    results, trees = [], []
+    for pid, start in targets:
+        r = rows.get(pid)
+        a = procargs(pid) if r else None
+        if not r or not a:
+            results.append({"pid": pid, "ok": True, "note": "already gone"})
+        elif "HC_TERMINAL_ID" not in a[1] or "/herdr-core/" not in a[1].get("HC_TERMINAL_SOCKET", ""):
+            results.append({"pid": pid, "ok": False, "error": f"process {pid} was not started in a Herdr terminal"})
+        # why: a pid can be reused; the start time proves it is still the process the list showed.
+        elif start is not None and abs(r["start"] - start) > 3:
+            results.append({"pid": pid, "ok": False, "error": f"process {pid} is a different process now"})
+        else:
+            tree = descendants(pid, rows) + [pid]
+            trees.append(tree)
+            results.append({"pid": pid, "ok": True, "tree": tree})
+    every = [p for tree in trees for p in tree]
+    for p in every:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    deadline = time.time() + 3
+    while time.time() < deadline and any(alive(p) for p in every):
+        time.sleep(0.2)
+    for res in results:
+        res["forced_pids"] = [p for p in res.pop("tree", []) if alive(p)]
+        for p in res["forced_pids"]:
+            try:
+                os.kill(p, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    if any(r.get("forced_pids") for r in results):
+        time.sleep(1)
+    # why: SIGKILL can still fail (another user's process, a process stuck in the kernel); say so.
+    for res in results:
+        forced = res.pop("forced_pids", [])
+        if forced:
+            res["forced"] = len(forced)
+        left = [p for p in forced if alive(p)]
+        if left:
+            res.update(ok=False, error=f"process {res['pid']}: {len(left)} process(es) did not stop: {', '.join(map(str, left))}")
+    return results
+
+
+def kill(pid, start=None):
+    res = kill_many([(pid, start)])[0]
+    return {**res, "stopped": 1 if res["ok"] else 0}
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def protected(c, cfg):
+    name = c.get("Name", "").lstrip("/")
+    compose = (c.get("Config", {}).get("Labels") or {}).get("com.docker.compose.project")
+    return any(fnmatch.fnmatch(name, p) for p in cfg["protected"]) or bool(compose and cfg["protect_compose"])
+
+
+def stop_many(ids, force=False):
+    """Stops running containers by id prefix or name with one `docker stop`; skips protected ones."""
+    containers = docker_containers() or []
+    cfg = load_config()
+    results, todo = [], []
+    for want in ids:
+        c = next((c for c in containers if c["Id"].startswith(want) or c.get("Name", "").lstrip("/") == want), None)
+        if not c:
+            results.append({"id": want, "ok": True, "note": "already gone"})
+        elif not force and protected(c, cfg):
+            results.append({"id": want, "ok": False, "error": f"{c['Name'].lstrip('/')} is protected (see {CONFIG}); use --force"})
+        else:
+            todo.append(c)
+            results.append({"id": want, "ok": True, "name": c["Name"].lstrip("/")})
+    if todo:
+        code, out, err = run(["docker", "stop", "-t", "5"] + [c["Id"] for c in todo], timeout=60)
+        stopped = set(out.split())
+        for res, c in zip([r for r in results if "name" in r], todo):
+            if c["Id"] not in stopped:
+                res.update(ok=False, error=err.strip() or "docker stop failed")
+        try:
+            os.remove(STATS_CACHE)
+        except OSError:
+            pass
+    return results
+
+
+def stop(container, force=False):
+    return stop_many([container], force)[0]
+
+
+def reap(specs, force=False):
+    """Stops many items in one go: `p<pid>@<start>` for a process tree, `c<id>` for a container."""
+    procs, conts, pspecs, cspecs = [], [], [], []
+    for spec in specs:
+        if spec.startswith("p"):
+            pid, _, start = spec[1:].partition("@")
+            procs.append((int(pid), int(start) if start else None))
+            pspecs.append(spec)
+        elif spec.startswith("c"):
+            conts.append(spec[1:])
+            cspecs.append(spec)
+    results = (kill_many(procs) if procs else []) + (stop_many(conts, force) if conts else [])
+    for r, spec in zip(results, pspecs + cspecs):
+        r["spec"] = spec
+    failed = [r for r in results if not r["ok"]]
+    return {"ok": not failed, "stopped": len(results) - len(failed), "failed": len(failed),
+            "forced": sum(r.get("forced", 0) for r in results), "errors": [r["error"] for r in failed], "results": results}
+
+
+def fmt_mem(mb):
+    return "-" if mb is None else f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{mb:.0f} MB"
+
+
+def fmt_age(s):
+    if s is None:
+        return "-"
+    d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
+    return f"{d}d {h}h" if d else f"{h}h {m}m" if h else f"{m}m" if m else f"{s}s"
+
+
+def table(data):
+    lines = []
+    tot = data["totals"]
+    lines.append(f"{tot['items']} items · {fmt_mem(tot['mem_mb'])}   left over: {tot['leftover']} · {fmt_mem(tot['leftover_mem_mb'])}")
+    row = lambda i: f"  {'!' if i['leftover'] else ' '} {i['kind']:<9} {str(i.get('pid') or i['id']):<12} {(str(i['cpu']) + '%') if i.get('cpu') is not None else '-':>6} {fmt_mem(i.get('mem_mb')):>8} {fmt_age(i.get('age_s')):>7}  {i['name']} {i['detail']}"[:160]
+    for t in data["terminals"]:
+        head = "CLOSED terminal (left over)" if t["state"] == "closed" else (t["where"] or "") + (f" [{t['agent']}]" if t["agent"] else "")
+        lines.append(f"\n{t['session']} {t['terminal']}  {head}  · {fmt_mem(t['mem_mb'])}")
+        lines += [row(i) for i in t["items"]]
+    if data["containers"]:
+        lines.append("\nContainers not linked to a terminal")
+        lines += [row(i) + ("  [protected]" if i["protected"] else "") for i in data["containers"]]
+    if data["docker"] is False:
+        lines.append("\nDocker is not reachable.")
+    return "\n".join(lines)
+
+
+def main(argv):
+    cmd = argv[0] if argv and not argv[0].startswith("-") else "list"
+    flags = set(a for a in argv if a.startswith("--"))
+    if cmd == "list":
+        data = collect(show_all="--all" in flags, with_docker="--no-docker" not in flags)
+        print(json.dumps(data) if "--json" in flags else table(data))
+    elif cmd == "watch":
+        while True:
+            text = table(collect(show_all="--all" in flags))
+            print("\033[H\033[2J" + text, flush=True)
+            time.sleep(3)
+    elif cmd == "kill" and len(argv) > 1:
+        start = int(argv[argv.index("--start") + 1]) if "--start" in argv else None
+        res = kill(int(argv[1]), start)
+        print(json.dumps(res))
+        return 0 if res["ok"] else 1
+    elif cmd == "claim":
+        print(json.dumps(claim(argv[1:])))
+    elif cmd == "reap" and len(argv) > 1:
+        res = reap([a for a in argv[1:] if not a.startswith("--")], "--force" in flags)
+        print(json.dumps(res))
+        return 0 if res["ok"] else 1
+    elif cmd == "stop" and len(argv) > 1:
+        res = stop(argv[1], "--force" in flags)
+        print(json.dumps(res))
+        return 0 if res["ok"] else 1
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

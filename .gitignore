@@ -1,0 +1,5 @@
+# Editor helpers that Herdr writes into a mod folder
+jsconfig.json
+gpui-kit.d.ts
+.DS_Store
+__pycache__/
