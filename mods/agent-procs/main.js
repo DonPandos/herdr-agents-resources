@@ -1,11 +1,11 @@
 // agent-procs: a Herdr tab or popup that lists what agents in Herdr terminals keep running
 // (processes, MCP servers, `docker run` containers) with CPU, memory, age and ports, and stops
 // it, one by one or in bulk. Left-over work (closed terminals, `--rm` containers without a
-// client) comes first. Data comes from the `agent-procs` command (bin/agent-procs).
+// client) comes first. Data comes from the `agent-procs` command (bin/agent-procs in this folder).
 // Open it from the palette ("Agent processes"), or `herdr-app do mod.open --name agent-procs`.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
-import { exec, home, theme, props, run, notify, checking, closeOverlay, window, shared, setShared } from "herdr";
+import { exec, home, appHome, theme, props, run, notify, checking, closeOverlay, window, shared, setShared } from "herdr";
 
 // Ids that agent-procs-chip asks to have selected when this view opens: { ids, until }.
 const PRESELECT = "agent-procs.preselect";
@@ -15,7 +15,8 @@ const HEAVY_MB = 300;        // a helper this big is shown outside its fold
 const BIG_MB = 500;          // memory shown in bold from here
 const LIST_MAX_W = 1240;     // why: in a wide tab the numbers drift far from the names
 
-const bin = () => props()?.bin ?? `${home()}/.local/bin/agent-procs`;
+// why: the CLI ships inside the agent-procs mod folder, so copying mods/ installs it too.
+const bin = () => props()?.bin ?? `${appHome()}/mods/agent-procs/bin/agent-procs`;
 // why: macOS always has /usr/bin/python3; on Linux the path varies, so env finds python3 on PATH.
 // props.python overrides both.
 const cli = (args, opts) => {

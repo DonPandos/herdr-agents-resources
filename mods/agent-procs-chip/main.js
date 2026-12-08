@@ -6,12 +6,13 @@
 // Props: { alertMb, every, bin } override the defaults.
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { exec, home, theme, props, run, notify, checking, window, setShared } from "herdr";
+import { exec, appHome, theme, props, run, notify, checking, window, setShared } from "herdr";
 
 const EVERY_MS = 30000;
 const ALERT_MB = 200;
 
-const bin = () => props()?.bin ?? `${home()}/.local/bin/agent-procs`;
+// why: the CLI ships inside the agent-procs mod folder, so copying mods/ installs it too.
+const bin = () => props()?.bin ?? `${appHome()}/mods/agent-procs/bin/agent-procs`;
 // why: macOS always has /usr/bin/python3; on Linux the path varies, so env finds python3 on PATH.
 // props.python overrides both.
 const cli = (args, opts) => {

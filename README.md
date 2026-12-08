@@ -2,6 +2,10 @@
 
 Two mods for the Herdr desktop app and one small command line tool. They show the processes and Docker containers that agents in Herdr terminals started, how much CPU and memory they use, and which of them nothing uses any more. You can stop them from the list.
 
+![Agent processes](preview.png)
+
+The picture shows made-up data.
+
 ## What problem it solves
 
 Agents start a lot of programs: dev servers, MCP servers, test runs, `docker run` containers, browsers. Often these programs keep running after the agent is done. When you close a terminal, some of them also keep running, because they detached from the terminal. After a day of work, these programs can hold many gigabytes of memory, and `ps` or Activity Monitor does not tell you which agent started them.
@@ -44,7 +48,7 @@ The repo has three parts:
 
 | Part | Path | What it is |
 | --- | --- | --- |
-| CLI | `bin/agent-procs` | The Python tool. It collects the data and stops items. The mods cannot work without it. |
+| CLI | `mods/agent-procs/bin/agent-procs` | The Python tool. It collects the data and stops items. The mods cannot work without it. It is in the view's mod folder, so it is installed with the mod. |
 | View | `mods/agent-procs` | The "Agent processes" list, as a popup or a tab. |
 | Chip | `mods/agent-procs-chip` | The status-bar item. It is optional. |
 
@@ -54,7 +58,7 @@ In the Herdr app, ask its agent:
 
 > Add the mod herdr.dev/mods/DonPandos/herdr-agents-resources
 
-The agent reads the files and tells you what the mods do. Then it installs them as in B. Make sure that it also puts `bin/agent-procs` into `~/.local/bin`. The mods do not work without it.
+The agent reads the files and tells you what the mods do. Then it installs them as in B. The CLI comes with the `agent-procs` mod folder.
 
 ### B. Install by hand
 
@@ -64,23 +68,14 @@ The agent reads the files and tells you what the mods do. Then it installs them 
    git clone https://github.com/DonPandos/herdr-agents-resources ~/herdr-agents-resources
    ```
 
-2. Link the CLI into `~/.local/bin`. The mods run `/usr/bin/python3 ~/.local/bin/agent-procs` on macOS, and `/usr/bin/env python3 ~/.local/bin/agent-procs` on Linux. You can also copy the file.
-
-   ```sh
-   mkdir -p ~/.local/bin
-   ln -s ~/herdr-agents-resources/bin/agent-procs ~/.local/bin/agent-procs
-   ```
-
-   To keep the CLI in another place, give its path to the mods with the `bin` prop (see [Props](#props)).
-
-3. Link (or copy) the two mods into the `mods` folder of your app home. The default app home is `~/.config/herdr-app`. `HERDR_APP_HOME` selects another one.
+2. Link (or copy) the two mods into the `mods` folder of your app home. The default app home is `~/.config/herdr-app`. `HERDR_APP_HOME` selects another one.
 
    ```sh
    ln -s ~/herdr-agents-resources/mods/agent-procs ~/.config/herdr-app/mods/agent-procs
    ln -s ~/herdr-agents-resources/mods/agent-procs-chip ~/.config/herdr-app/mods/agent-procs-chip
    ```
 
-4. Add the key. Open `~/.config/herdr-app/keys.json` and add this line to the `"global"` section:
+3. Add the key. Open `~/.config/herdr-app/keys.json` and add this line to the `"global"` section:
 
    ```json
    "cmd-shift-k": "mod.open:agent-procs",
@@ -88,7 +83,7 @@ The agent reads the files and tells you what the mods do. Then it installs them 
 
    If `cmd-shift-k` already does something for you, choose another key. Note: Herdr keeps an edited `keys.json` as yours. After an edit, Herdr does not add its new default keys to it any more.
 
-5. Check the mods:
+4. Check the mods:
 
    ```sh
    herdr-app check ~/.config/herdr-app/mods/agent-procs
@@ -97,21 +92,30 @@ The agent reads the files and tells you what the mods do. Then it installs them 
 
    `herdr-app` is the app's program. On macOS it is `/Applications/Herdr.app/Contents/MacOS/Herdr` or `~/Applications/Herdr.app/Contents/MacOS/Herdr`. On Linux, use the path where you installed the app.
 
-6. Restart the app. Herdr finds a new mod folder only when the app starts. `app.restart` keeps your terminals running:
+5. Restart the app. Herdr finds a new mod folder only when the app starts. `app.restart` keeps your terminals running:
 
    ```sh
    herdr-app do app.restart
    ```
 
-7. Test the CLI:
+6. Test the CLI:
 
    ```sh
-   ~/.local/bin/agent-procs list
+   ~/.config/herdr-app/mods/agent-procs/bin/agent-procs list
    ```
 
-8. Optional: add the chip to your layout (see [Add the chip to the status bar](#add-the-chip-to-the-status-bar)).
+   The mods run this file with `/usr/bin/python3` on macOS and with `/usr/bin/env python3` on Linux. To use the CLI in a terminal, link it into your `PATH`:
 
-**More than one app home.** Each Herdr window has its own app home. For example, the session picker mod uses one app home per herdr-core session. Do steps 3 to 6 in each app home where you want the mods. You need the CLI only once.
+   ```sh
+   mkdir -p ~/.local/bin
+   ln -s ~/herdr-agents-resources/mods/agent-procs/bin/agent-procs ~/.local/bin/agent-procs
+   ```
+
+   To keep the CLI in another place, give its path to the mods with the `bin` prop (see [Props](#props)).
+
+7. Optional: add the chip to your layout (see [Add the chip to the status bar](#add-the-chip-to-the-status-bar)).
+
+**More than one app home.** Each Herdr window has its own app home. For example, the session picker mod uses one app home per herdr-core session. Do steps 2 to 5 in each app home where you want the mods. Each app home uses the CLI in its own `agent-procs` mod folder.
 
 ### Add the chip to the status bar
 
@@ -269,7 +273,7 @@ Props are optional settings that a layout or a command gives to a mod.
 
 | Mod | Prop | Default | What it does |
 | --- | --- | --- | --- |
-| both | `bin` | `~/.local/bin/agent-procs` | Path of the CLI. |
+| both | `bin` | `<app home>/mods/agent-procs/bin/agent-procs` | Path of the CLI. |
 | both | `python` | `/usr/bin/python3` (macOS), `python3` from `PATH` (Linux) | Path of the Python program that runs the CLI. |
 | agent-procs | `sort` | none | `"cpu"`, `"mem"` or `"age"`: opens the sorted list. |
 | agent-procs | `show` | none | An item id (for example `p12345`): opens with the cursor on this item. |
@@ -339,7 +343,7 @@ The view runs `agent-procs list --json` every 5 seconds. The chip runs it every 
 
 ## Security
 
-The mods and the CLI run programs on your computer and can stop processes. Read `bin/agent-procs` (about 760 lines), `mods/agent-procs/main.js` (about 440 lines) and `mods/agent-procs-chip/main.js` (about 90 lines) before you install them.
+The mods and the CLI run programs on your computer and can stop processes. Read `mods/agent-procs/bin/agent-procs` (about 760 lines), `mods/agent-procs/main.js` (about 440 lines) and `mods/agent-procs-chip/main.js` (about 90 lines) before you install them.
 
 - **Programs it runs:**
   - The mods run the CLI with `/usr/bin/python3` (macOS) or `/usr/bin/env python3` (Linux). They run `/bin/sh` to read `HC_SESSION`. For "Open folder" they run `/usr/bin/open` (macOS) or `xdg-open` (Linux).
@@ -370,10 +374,10 @@ The mods and the CLI run programs on your computer and can stop processes. Read 
 ## Troubleshooting
 
 **The list shows "agent-procs: … No such file or directory".**
-- The CLI is not at `~/.local/bin/agent-procs`. Link it (step 2 of the install), or give its path in the `bin` prop.
+- The CLI is not at `<app home>/mods/agent-procs/bin/agent-procs`. This happens when the `agent-procs` mod folder has another name, or the `bin` file is missing. Give the CLI path in the `bin` prop of both mods.
 
 **"update failed" at the top.**
-- Run `~/.local/bin/agent-procs list` in a terminal and read the error.
+- Run `~/.config/herdr-app/mods/agent-procs/bin/agent-procs list` in a terminal and read the error.
 - macOS: check that `/usr/bin/python3` works. On a new Mac, it asks you to install the Command Line Tools.
 - Linux: check that `python3` is in the `PATH` that the Herdr app gives to mods. If it is not, give its full path in the `python` prop.
 
@@ -410,10 +414,10 @@ The mods and the CLI run programs on your computer and can stop processes. Read 
 
 2. Remove the line `"cmd-shift-k": "mod.open:agent-procs"` from your `keys.json`.
 3. Remove the `agent-procs-chip` block from your layout. If you added a `status-row`, you can put the single `status` block back.
-4. Delete the CLI, its cache and its config:
+4. Delete the CLI link (if you made one), the cache and the config:
 
    ```sh
-   rm ~/.local/bin/agent-procs
+   rm -f ~/.local/bin/agent-procs
    rm -r ~/.cache/agent-procs ~/.config/agent-procs
    ```
 

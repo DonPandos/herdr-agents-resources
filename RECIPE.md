@@ -1,6 +1,8 @@
 # Agent processes
 
-A list of the processes and Docker containers that agents in Herdr terminals started, with CPU, memory, running time and ports. An *item* is one row: a process tree or a container. An item is **left over** when nothing uses it any more: its terminal is closed, or it is a `--rm` container without its `docker run` client. Left-over items come first and stop with two clicks. Three parts: a Python CLI (`bin/agent-procs`) that collects the data and stops items, a view mod (`agent-procs`) and a status-bar chip mod (`agent-procs-chip`). Both mods only call the CLI.
+A list of the processes and Docker containers that agents in Herdr terminals started, with CPU, memory, running time and ports. An *item* is one row: a process tree or a container. An item is **left over** when nothing uses it any more: its terminal is closed, or it is a `--rm` container without its `docker run` client. Left-over items come first and stop with two clicks. A chip in the status bar shows the left-over memory, gives an alert when it passes 200 MB, and opens the list with the left-over items selected. Three parts: a Python CLI (`mods/agent-procs/bin/agent-procs`) that collects the data and stops items, a view mod (`agent-procs`) and a status-bar chip mod (`agent-procs-chip`). Both mods only call the CLI.
+
+![Agent processes](preview.png)
 
 ## What you see
 
@@ -29,7 +31,7 @@ A popup (dialog overlay, 1000px wide, 0.8 of the window height) or a tab pane. B
      - **Why:** 150px, 11px, truncated. "failed: <error>" in `ansi1` (tooltip: the error), else the reason, in `foreground` if left over, else `dim`.
      - **CPU** "<n>%" or "–", **Memory**, **Running**: right-aligned, `muted`; CPU from 50% and memory from 500MB in semibold `foreground`.
      - **Action**, 70px: "protected" (10px `dim`), or "Stopping…" (11px `dim`), or a button 22px high, radius 5px, 11px: "Kill" (process) or "Stop" (container). Background `raised` with `muted` text; `selected` with `foreground` text if left over; when armed: "Sure?", background `ansi1`, text `background`, semibold.
-   - **Terminal head:** 30px high, padding 6px side, 8px gap, radius 6px. "<session> · <terminal>" semibold; title or folder in `muted`, truncated; a status tag (10.5px, padding 5px, radius 4px, background `raised`; text `working`, `blocked` or `done` for these statuses, else `dim`; "session not reachable" for an unreachable session); the agent name 11px `dim`; a bulk button "Stop all but MCP"; the memory sum (68px).
+   - **Terminal head:** 30px high, padding 6px side, 8px gap, radius 6px. "<session> · <terminal>" semibold; title or folder in `muted`, truncated; a status tag (10.5px, padding 5px, radius 4px, background `raised`; text `working`, `blocked` or `done` for these statuses, else `dim` (for example `idle`); no tag when the terminal has no status; "session not reachable" for an unreachable session); the agent name 11px `dim`; a bulk button "Stop all but MCP"; the memory sum (68px).
    - **Fold row:** 24px high, padding left 30px, 6px gap, radius 6px, 11px `dim`, hover `hover`. "▸" closed, "▾" open.
    - Empty list: "Nothing is running from agents. All clean." (`dim`). No data yet: "Loading…".
 4. **Details panel** (only when a row is under the cursor). Max height 220px, padding 14px × 10px, 4px gap, top border `border`, background `raised`, 11.5px.
@@ -69,7 +71,7 @@ Tooltip: "Left over (nothing uses them any more):" plus one line "<name> · <mem
 ### The view
 
 - **Open:** key `cmd-shift-k` (`mod.open:agent-procs` in the `global` section of `keys.json`), the palette entries "Agent processes: show as a popup" (`mod.open`) and "Agent processes: open in a new tab" (`tab.new` with `mod: "agent-procs"`, `name: "Processes"`), the chip, or `herdr-app do mod.open --name agent-procs`. `mod.open` toggles: a second call closes the popup.
-- **Props:** `bin` (CLI path), `sort` (`"cpu"`, `"mem"` or `"age"`: start in sorted mode), `show` (an item id: start with the cursor on it and scroll to it).
+- **Props:** `bin` (CLI path), `python` (the Python program), `sort` (`"cpu"`, `"mem"` or `"age"`: start in sorted mode), `show` (an item id: start with the cursor on it and scroll to it).
 - **Start:** take the preselect (see the chip) if its `until` is in the future, and clear the shared key. Load at once. Then load every 5s while `window()?.visible !== false`. Focus the view after 300ms. Read this window's session once with `/bin/sh -c 'printf %s "${HC_SESSION-}"'`; empty means `default`.
 - **Load:** `<python> <bin> list --json [--all]`, timeout 25s. One load at a time. A load that is asked for during a load runs when that load ends. On exit 0, parse the JSON; after the first good load, select the preselected ids (only items that can stop). Otherwise the error is the last line of stderr (or stdout, or "exit <code>").
 - **Groups** (default mode), in this order:
@@ -87,7 +89,7 @@ Tooltip: "Left over (nothing uses them any more):" plus one line "<name> · <mem
 
 ### The chip
 
-- **Props:** `bin`, `alertMb` (default 200), `every` (default 30000 ms).
+- **Props:** `bin`, `python`, `alertMb` (default 200), `every` (default 30000 ms).
 - **Poll:** at start, then every `every` ms while the window is visible. One poll at a time. `<python> <bin> list --json`, timeout 25s. Left over = all items with `leftover`. A failed poll keeps the last data.
 - **Alert:** after each good poll, run `claim` with the ids of the left-over items if their memory is `alertMb` or more, else with no ids. If `claim` returns new ids: write the preselect, then notify with title "Agents left <mem> running", body "<up to 3 names of the new items>[ and <n> more]. Nothing uses them any more.", level `warning`, timeout 15000, action `mod.open` with `{name: "agent-procs"}`.
 - **Click:** if items are left over, write the preselect. Then run `mod.open` with `{name: "agent-procs"}`.
@@ -95,7 +97,7 @@ Tooltip: "Left over (nothing uses them any more):" plus one line "<name> · <mem
 
 ## Built from
 
-- **Files:** `bin/agent-procs` (Python 3, standard library only, executable); `mods/agent-procs/mod.json` and `main.js`; `mods/agent-procs-chip/mod.json` and `main.js`; `keys.json` with `{"global": {"cmd-shift-k": "mod.open:agent-procs"}}`.
+- **Files:** `mods/agent-procs/bin/agent-procs` (Python 3, standard library only, executable); `mods/agent-procs/mod.json` and `main.js`; `mods/agent-procs-chip/mod.json` and `main.js`; `keys.json` with `{"global": {"cmd-shift-k": "mod.open:agent-procs"}}`.
 - **mods/agent-procs/mod.json:** `"place": "none"`, `"title": "Agent processes"`, `"overlay": {"kind": "dialog", "width": 1000, "height": 0.8}`, and two `palette` entries with the words "processes procs agents running kill stop docker containers memory cpu resources leftover": "Agent processes: open in a new tab" (command `tab.new`, args `{"mod": "agent-procs", "name": "Processes"}`) and "Agent processes: show as a popup" (command `mod.open`, args `{"name": "agent-procs"}`).
 - **mods/agent-procs-chip/mod.json:** `{"place": "none", "title": "Agent processes chip"}`. It shows only in a layout block `{"id": "agent-procs-chip", "type": "block", "size": {"px": 160}, "content": {"mod": "agent-procs-chip"}}` in the status row.
 - **View main.js:** a `View` subclass (default export). Imports: `View`, `div` from `gpui-kit`; `v_flex`, `h_flex`, `Scrollbar`, `ScrollHandle` from `gpui-base`; `exec`, `home`, `theme`, `props`, `run`, `notify`, `checking`, `closeOverlay`, `window`, `shared`, `setShared` from `herdr`. State: data, error, loading and again flags, `all`, load time, open folds, armed target and its timer, busy ids, stopped ids with time, failed ids with error, selection (id → item), row places, cursor, visible rows, session, sort, scroll handle, focus handle. Rows are direct children of the scroll area, so `scroll_to_item` can reach them; a `WeakMap` maps a row element to its item id.
@@ -114,6 +116,7 @@ Tooltip: "Left over (nothing uses them any more):" plus one line "<name> · <mem
 - **Data contract** (`list --json`): `{at, sessions: {<name>: reachable}, docker: true | false | null, terminals: [{key, session, terminal, state: "live" | "closed" | "unknown", agent, status, where, cwd, mem_mb, items}], containers: [item], totals: {items, mem_mb, leftover, leftover_mem_mb, killable_mem_mb, protected_mem_mb}}`. Process item: `{type: "process", kind, reason, id: "p<pid>", pid, start, name, detail, cmd, cwd, ports, cpu, mem_mb, count, age_s, leftover, container?}`. Container item: `{type: "container", kind: "container", id: <12 chars>, name, detail, cmd, reason, ports, cpu, mem_mb, count: 1, age_s, protected, auto_remove, leftover}`. `mem_mb` is the RSS sum; `cwd` starts with `~` under the home folder; `docker` is `null` with `--no-docker`.
 - **Reap:** processes first: refuse a pid without the mark (`HC_TERMINAL_ID`, and `/herdr-core/` in `HC_TERMINAL_SOCKET`) or whose start differs by more than 3s; a missing pid is "already gone" (ok). The tree is the pid plus all its descendants by parent id (all own processes, marked or not). `SIGTERM` to every tree at once, wait up to 3s (check every 0.2s), `SIGKILL` the rest, wait 1s, report any pid still alive. Containers: match by id prefix or exact name; skip protected ones without `--force`; one `docker stop -t 5`; delete the stats cache. Result: `{ok, stopped, failed, forced, errors, results: [{spec, ok, error?, note?, forced?}]}`.
 - **Claim:** return the ids that are not in `notified.json`, then write exactly the given ids (atomic: temp file and rename).
+- **CLI path:** `<bin>` is the `bin` prop, else `${appHome()}/mods/agent-procs/bin/agent-procs`. Both mods use this path.
 - **Python:** `<python>` is the `python` prop, else `/usr/bin/python3` on macOS; on Linux (`window().platform === "linux"`) run `/usr/bin/env python3 <bin> …`.
 - **Programs run:** mods: `<python>`, `/bin/sh`, `/usr/bin/open` (macOS) or `xdg-open` (Linux); CLI: `hc`, `docker`, and on macOS `ps` and `lsof` (Linux reads `/proc`). No network.
 
@@ -131,7 +134,8 @@ Tooltip: "Left over (nothing uses them any more):" plus one line "<name> · <mem
 - **RSS** counts shared memory once per process, so browsers look larger than they are.
 - **Testcontainers** containers have no `docker run` client and are not linked to their Java process.
 - **A new mod folder** is found only at app start (`app.restart` keeps terminals running). Each app home needs its own copy or link.
-- Herdr's shipped layouts are read-only: the chip needs a cloned layout (`layout.clone`).
+- Herdr's shipped layouts are read-only: the chip needs a cloned layout (`layout.clone`). This package ships no layout: add the chip block to the person's own layout.
+- **The CLI lives in the `agent-procs` mod folder,** because an install copies only `mods/<name>/`. If that folder gets another name (a name clash), set the `bin` prop of both mods. To use the CLI in a terminal, link it into `~/.local/bin`.
 
 ## Done when
 
